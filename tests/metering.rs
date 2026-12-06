@@ -122,3 +122,58 @@ fn spending_the_budget_cancels_live_runs_and_refuses_work_until_it_is_raised() {
         "completed"
     );
 }
+
+/// A session's model starts one of re:agent's built-in agents, on another model. The agent's
+/// spending is in the session's usage, on a row of its own model and at that model's price.
+#[test]
+fn what_a_built_in_agent_spends_is_in_the_sessions_usage() {
+    const CHEAP: &str = "gpt-6-luna";
+    let f = Fixture::new();
+    let mut table = prices(2.0, 0.5, 8.0);
+    let cheap = Price {
+        input: 1.0,
+        cached_input: 0.1,
+        output: 4.0,
+    };
+    table.insert(CHEAP.into(), cheap);
+    f.reactor.set_prices(table).unwrap();
+    let mut spec = spec(&f.repo, "delegating", &[]);
+    spec.permissions.agents = true;
+    let id = f.reactor.start(spec).unwrap();
+    for _ in 0..2 {
+        let text = format!("SPAWN {CHEAP} for this.");
+        let run = f.reactor.send(&id, &text, None).unwrap();
+        let end = f.reactor.wait(&id, &run).unwrap();
+        assert_eq!(end.status, "completed", "{}", end.reason);
+
+        // Once a Run has ended, all its agents spent has been charged, and charged once.
+        let usage = f.reactor.usage(&Labels::new()).unwrap();
+        for (model, input, output) in [(MODEL, 2.0, 8.0), (CHEAP, 1.0, 4.0)] {
+            let asked = f.provider.requests_to(model) as i64;
+            assert!(asked > 0, "{model} was never asked");
+            let row = usage.iter().find(|r| r.model == model).unwrap();
+            assert_eq!(row.session, id);
+            assert_eq!(
+                (row.input_tokens, row.output_tokens),
+                (11 * asked, 3 * asked)
+            );
+            assert!(row.known && row.priced);
+            let dollars = asked as f64 * (11.0 * input + 3.0 * output) / 1e6;
+            assert!(close(row.dollars, dollars), "{model}: {}", row.dollars);
+        }
+    }
+    assert_eq!(f.provider.requests_to(CHEAP), 2);
+}
+
+/// Built-in agents are off unless the spec asks for them: the model is not offered `spawn`.
+#[test]
+fn built_in_agents_are_off_unless_the_spec_asks() {
+    let f = Fixture::new();
+    let id = f.reactor.start(spec(&f.repo, "alone", &[])).unwrap();
+    let run = f
+        .reactor
+        .send(&id, "SPAWN gpt-6-luna please.", None)
+        .unwrap();
+    f.reactor.wait(&id, &run).unwrap();
+    assert_eq!(f.provider.requests_to("gpt-6-luna"), 0);
+}

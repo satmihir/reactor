@@ -45,7 +45,7 @@ let id = reactor.start(Spec {
     model: "gpt-6.1-sol".into(),
     effort: None,
     instructions: Some("…".into()),
-    permissions: Permissions { read_only: false, commands: true, web_search: false },
+    permissions: Permissions { read_only: false, commands: true, web_search: false, agents: false },
     host_tools: vec![/* reactor::HostTool { name, description, input_schema, read_only } */],
     labels: [("unit".into(), "auth".into())].into(),
 })?;
@@ -65,7 +65,7 @@ are process environment in re:agent, not per Session, so they belong there.
 |---|---|
 | `Reactor::open(config)` | Opens reactor's folder (one reactor at a time). Follows sessions whose seats still run and settles the ones whose seats ended while no reactor was watching. |
 | `on_tool(handler)` | One handler for every host-tool call, given the session ID and labels. |
-| `start(spec)` | Makes the worktree, starts the seat, returns the session ID. |
+| `start(spec)` | Makes the worktree, starts the seat, returns the session ID. A model or effort that re:agent's catalog does not list is refused with `invalid_argument` before anything is made. |
 | `stop(id)` | Cancels live work and ends the process. The session can resume. |
 | `retire(id, remove_worktree)` | Ends the session for good. Removes the worktree reactor made if asked, and keeps the branch. |
 | `list(labels)`, `status(id)` | Sessions carrying every given label, oldest first; state, pid, workspace, branch. |
@@ -79,6 +79,35 @@ are process environment in re:agent, not per Session, so they belong there.
 
 There is no resume call. Any call that needs a process starts one, so a stopped, lost or idle
 session resumes on its next `send`, `ask` or `steer`.
+
+A consumer that also waits on work of its own can run a short thread that loops on `events`
+and signals whatever the consumer waits on. The cursor means nothing is missed between calls.
+
+### Reading beside a live consumer
+
+Only one reactor can have a folder open, but any number of **viewers** can read it from any
+process, whether or not a reactor is open:
+
+```rust
+let viewer = reactor::Viewer::open(config)?; // the same Config the consumer opens
+for session in viewer.list(&Labels::new())? { /* … */ }
+```
+
+`Viewer` has `list`, `status`, `usage`, `events` and `read`, which answer as `Reactor`'s do, and
+no call that starts, sends or changes anything. `open` refuses with `not_found` if no reactor has
+ever opened the folder. `events` checks for news every tenth of a second.
+
+A viewer shows what has been recorded. Reactors do nearly all the recording, so with none open a
+viewer shows the sessions as the last one left them: a session can read `working` after its Run
+has ended or its process has died, until a reactor opens again.
+
+### Built-in agents
+
+`Permissions.agents` (off by default) lets the session's model start and direct re:agent's own
+agents, which may start more of their own. They work in the session's workspace, may run on other
+models, cannot write if the session is read-only, and have no host tools. Their own tool calls
+are not in the event stream; the session's calls that start and direct them are. Cancelling a Run
+stops its agents. What they spend is metered; see below.
 
 ### States
 
@@ -96,6 +125,7 @@ given label; events of no session (the budget's) always match.
 |---|---|---|
 | `session_started`, `session_stopped`, `session_retired`, `session_lost` | reactor | workspace, branch, model / – / worktree_removed, reason / run |
 | `process_started`, `process_exited` | reactor | pid / pid, reason (`idle`, `stop`, `retire`, `reopen`, `exited`) |
+| `session_unwatched` | the seat | runs: the Runs it cancelled because no reactor was open |
 | `run_changed` | re:agent change events | run, state, activity |
 | `run_ended` | re:agent Run result | run, status, reason, reply, steps, tool_calls, usage, cost |
 | `compaction` | re:agent change events | run, status, reason, replaced_entries |
@@ -129,9 +159,18 @@ to another process is never signalled.
   Side questions are outside that total, so `ask` charges their usage separately. Nothing is
   counted twice. If the total shrinks because a process died before saving, what was charged
   stays charged and growth from the new total is charged again.
-- Usage is priced when recorded, at the session's model, from `set_prices` (dollars per
+- re:agent leaves built-in agents out of that total. reactor reads each agent's own total from
+  the Session's checkpoint and charges its growth at the agent's model, so `usage` has a row for
+  each model and the budget covers them all. `RunEnd.usage` and `RunEnd.cost` are re:agent's and
+  cover the session's own model only.
+- re:agent saves agents' totals when the session's model takes its next step and when the Run
+  ends, not while that model waits for its agents. Until then their spending is not in `usage`
+  and cannot set off the budget, so a Run with agents can overshoot by all they spend during one
+  wait.
+- Usage is priced when recorded, at the model that spent it, from `set_prices` (dollars per
   million input, cached-input and output tokens; reasoning is output). Usage of a model with no
-  price is recorded with no dollars, and `UsageRow.priced` is false.
+  price is recorded with no dollars, and `UsageRow.priced` is false. It does not count towards the
+  budget, so price every model that agents may use.
 - Where re:agent's usage is incomplete, reactor records the gap rather than guessing:
   `UsageRow.known` is false, unreported attempts are counted, and a `usage_gap` event is
   emitted.
@@ -140,6 +179,9 @@ to another process is never signalled.
   and `ask` with `budget_exhausted` until the budget is raised (`budget_raised`). Usage is only
   known after each model response, so spending can overshoot the budget by the responses in
   flight.
+- Only an open reactor enforces the budget. With none open, each session can spend for up to
+  `config.unwatched_limit` before its seat cancels its Runs; see below. The next reactor to open
+  charges what was spent.
 
 ### Processes
 
@@ -148,6 +190,13 @@ to another process is never signalled.
 - A seat exits after `config.idle_exit` (default ten minutes) with nothing to do. re:agent's
   `serve` counts reactor's waiting event read as activity, so while reactor follows a seat it
   ends the seat itself; the seat's own timer covers the time when no reactor runs.
+- Seats check whether a reactor has the folder open. Once none has for `config.unwatched_limit`
+  (default one minute), a seat cancels its live Runs, queued ones included, and records
+  `session_unwatched`. The session stays idle and resumable, and the next consumer finds the
+  event and the cancelled Runs' `run_ended`. A consumer that restarts within the limit
+  interrupts nothing. A running seat keeps the limit it was started with. A consumer that hangs
+  but still has the reactor open counts as open, and reactor's own threads go on metering in it;
+  one suspended as a whole also counts as open, and then nothing is metered until it continues.
 - re:agent keeps at most 256 command receipts per opening. After 224 commands (messages,
   questions, steers), reactor closes and reopens the session at its next idle moment. A
   consumer that keeps a Run queued without pause past 256 commands gets re:agent's
@@ -161,7 +210,7 @@ to another process is never signalled.
 
 ### Files
 
-`dir/reactor.db` (SQLite: sessions, labels, Runs, events, usage, host-tool calls, settings),
+`dir/reactor.db` (SQLite: sessions, labels, Runs, events, usage, agents, host-tool calls, settings),
 `dir/host.sock`, `dir/lock`, `dir/logs/<session>.log` (seat stderr), `dir/worktrees/<session>`.
 re:agent keeps its checkpoints in its own cache folder, in the seats' environment.
 

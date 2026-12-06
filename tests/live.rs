@@ -124,11 +124,7 @@ fn a_live_session_runs_end_to_end() {
              sentences."
                 .into(),
         ),
-        permissions: Permissions {
-            read_only: false,
-            commands: true,
-            web_search: false,
-        },
+        permissions: Permissions::default(),
         host_tools: vec![HostTool {
             name: "record_note".into(),
             description: "Record a one-line note for the host. Returns a receipt.".into(),

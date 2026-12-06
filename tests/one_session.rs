@@ -1,6 +1,7 @@
 mod common;
 
 use common::*;
+use reactor::Labels;
 use std::process::Command;
 
 #[test]
@@ -50,4 +51,31 @@ fn a_start_that_fails_leaves_no_worktree_behind() {
     );
     let sessions = f.reactor.list(&reactor::Labels::new()).unwrap();
     assert_eq!(sessions[0].state, reactor::State::Retired);
+}
+
+/// re:agent's catalog decides which models and efforts exist; anything else is refused before
+/// a worktree or a session is made.
+#[test]
+fn a_start_with_an_unknown_model_or_effort_is_refused() {
+    let f = Fixture::new();
+    for (model, effort, named) in [
+        ("gpt-6.1-soul", None, "gpt-6.1-soul"),
+        ("", None, "no model"),
+        (MODEL, Some("extreme"), "extreme"),
+        // `none` is an effort of some models, though not of this one.
+        (MODEL, Some("none"), "none"),
+    ] {
+        let mut spec = spec(&f.repo, "refused", &[]);
+        spec.model = model.into();
+        spec.effort = effort.map(Into::into);
+        let refused = f.reactor.start(spec).unwrap_err();
+        assert_eq!(refused.code, "invalid_argument");
+        assert!(refused.message.contains(named), "{}", refused.message);
+    }
+    assert!(f.reactor.list(&Labels::new()).unwrap().is_empty());
+
+    // The branch was never made, so it is free for a spec that is right.
+    let mut spec = spec(&f.repo, "refused", &[]);
+    spec.effort = Some("low".into());
+    f.reactor.start(spec).unwrap();
 }

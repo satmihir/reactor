@@ -25,9 +25,10 @@ struct Seen {
 
 /// Provider plays the model over the OpenAI Responses protocol. Its answer depends on the
 /// request's latest input item: a tool's output is echoed back as `Tool said: …`; words
-/// `CALL name` make a call to tool `name`; `HOLD` keeps the response open until the test ends
-/// or the client goes away; anything else gets `Done.`. Every response reports 11 input and 3
-/// output tokens, except one whose input says `UNMETERED`, which reports none.
+/// `CALL name` make a call to tool `name`; `SPAWN model` starts a built-in agent on that model,
+/// told to say hello; `HOLD` keeps the response open until the test ends or the client goes
+/// away; anything else gets `Done.`. Every response reports 11 input and 3 output tokens, except
+/// one whose input says `UNMETERED`, which reports none.
 pub struct Provider {
     pub url: String,
     stop: Arc<AtomicBool>,
@@ -74,6 +75,12 @@ impl Provider {
     pub fn requests(&self) -> usize {
         self.seen.0.lock().unwrap().requests.len()
     }
+
+    /// Requests_to counts the requests made to one model.
+    pub fn requests_to(&self, model: &str) -> usize {
+        let seen = self.seen.0.lock().unwrap();
+        seen.requests.iter().filter(|r| r["model"] == model).count()
+    }
 }
 
 impl Drop for Provider {
@@ -104,7 +111,11 @@ fn answer(mut stream: TcpStream, stop: &AtomicBool, seen: &(Mutex<Seen>, Condvar
         return;
     };
     let request: Value = serde_json::from_str(&body).unwrap();
-    seen.0.lock().unwrap().requests.push(request.clone());
+    let number = {
+        let mut seen = seen.0.lock().unwrap();
+        seen.requests.push(request.clone());
+        seen.requests.len()
+    };
     let _ = write!(
         stream,
         "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n"
@@ -117,6 +128,13 @@ fn answer(mut stream: TcpStream, stop: &AtomicBool, seen: &(Mutex<Seen>, Condvar
             "Tool said: {}",
             latest["output"].as_str().unwrap_or("")
         ))
+    } else if let Some(model) = said.split("SPAWN ").nth(1) {
+        let model: String = model
+            .chars()
+            .take_while(|c| c.is_ascii_alphanumeric() || "-.".contains(*c))
+            .collect();
+        let arguments = json!({"task":"Say hello.","context":{},"model":model}).to_string();
+        json!({"type":"function_call","status":"completed","call_id":format!("call-spawn-{number}"),"name":"spawn","arguments":arguments})
     } else if let Some(name) = said.split("CALL ").nth(1) {
         let name: String = name
             .chars()

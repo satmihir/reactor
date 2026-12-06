@@ -1,6 +1,6 @@
 use crate::{Event, Labels, RunEnd, Spec, UsageRow};
 use reagent::session_api::{RunRef, Usage};
-use rusqlite::{params, params_from_iter, Connection, OptionalExtension};
+use rusqlite::{params, params_from_iter, Connection, OpenFlags, OptionalExtension};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -53,6 +53,13 @@ CREATE TABLE IF NOT EXISTS usage (
     unreported INTEGER NOT NULL,
     known INTEGER NOT NULL,
     cost REAL
+);
+CREATE TABLE IF NOT EXISTS agents (
+    session TEXT NOT NULL,
+    agent TEXT NOT NULL,
+    model TEXT NOT NULL,
+    seen_usage TEXT NOT NULL,
+    PRIMARY KEY (session, agent)
 );
 CREATE TABLE IF NOT EXISTS host_calls (
     session TEXT NOT NULL,
@@ -131,6 +138,13 @@ impl Registry {
         db.execute_batch("PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;")
             .map_err(text)?;
         db.execute_batch(SCHEMA).map_err(text)?;
+        Ok(Self { db })
+    }
+
+    /// View opens an existing registry file to read it beside whoever writes it.
+    pub fn view(path: &Path) -> Result<Self, String> {
+        let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+        let db = Connection::open_with_flags(path, flags).map_err(text)?;
         Ok(Self { db })
     }
 
@@ -260,6 +274,39 @@ impl Registry {
             .execute(
                 "UPDATE sessions SET seen_usage = ? WHERE id = ?",
                 params![serde_json::to_string(usage).unwrap(), id],
+            )
+            .map(drop)
+            .map_err(text)
+    }
+
+    /// Agent returns the model of one of a session's built-in agents and the total last read for
+    /// it, if reactor has charged it before.
+    pub fn agent(&self, id: &str, agent: &str) -> Result<Option<(String, Usage)>, String> {
+        self.db
+            .query_row(
+                "SELECT model, seen_usage FROM agents WHERE session = ? AND agent = ?",
+                [id, agent],
+                |r| {
+                    let seen: String = r.get(1)?;
+                    Ok((r.get(0)?, serde_json::from_str(&seen).unwrap()))
+                },
+            )
+            .optional()
+            .map_err(text)
+    }
+
+    pub fn set_agent(
+        &self,
+        id: &str,
+        agent: &str,
+        model: &str,
+        seen: &Usage,
+    ) -> Result<(), String> {
+        self.db
+            .execute(
+                "INSERT INTO agents (session, agent, model, seen_usage) VALUES (?, ?, ?, ?)
+                 ON CONFLICT DO UPDATE SET seen_usage = excluded.seen_usage",
+                params![id, agent, model, serde_json::to_string(seen).unwrap()],
             )
             .map(drop)
             .map_err(text)

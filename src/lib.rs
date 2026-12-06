@@ -11,10 +11,13 @@ mod process;
 mod registry;
 /// The seat program, which serves one session from a process of its own.
 pub mod seat;
+mod viewer;
+mod watch;
 mod worktree;
 
 pub use meter::{Price, UsageRow};
 pub use reagent::session_api::{EntryView, HostTool, HostToolOutcome, SavedEntryPage, Usage};
+pub use viewer::Viewer;
 
 use process::Seat;
 use reagent::session_api::{CommandInfo, RunInfo, SessionSnapshot};
@@ -24,7 +27,6 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap};
 use std::ffi::OsString;
-use std::os::fd::AsRawFd;
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Condvar, Mutex};
@@ -33,9 +35,6 @@ use std::time::{Duration, Instant};
 /// REOPEN_AT is how many commands an opening admits before reactor reopens it at its next idle
 /// moment, short of the 256 receipts re:agent keeps per opening.
 const REOPEN_AT: usize = 224;
-
-/// HISTORY_PAGE is how many Entries one `read` returns.
-const HISTORY_PAGE: usize = 50;
 
 /// SOCKET_PATH bounds a Unix socket path; macOS allows 104 bytes.
 const SOCKET_PATH: usize = 100;
@@ -58,16 +57,21 @@ pub struct Config {
     pub seat_env: Vec<(OsString, OsString)>,
     /// idle_exit is how long a seat has nothing to do before its process exits.
     pub idle_exit: Duration,
+    /// unwatched_limit is how long a seat's Runs go on with no reactor open to meter them
+    /// before the seat cancels them. A running seat keeps the limit it was started with.
+    pub unwatched_limit: Duration,
 }
 
 impl Config {
-    /// New keeps files in `dir`, runs seats with `seat`, and lets them idle ten minutes.
+    /// New keeps files in `dir`, runs seats with `seat`, lets them idle ten minutes, and lets
+    /// their Runs go on for a minute with no reactor open.
     pub fn new(dir: impl Into<PathBuf>, seat: Vec<OsString>) -> Self {
         Self {
             dir: dir.into(),
             seat,
             seat_env: Vec::new(),
             idle_exit: Duration::from_secs(600),
+            unwatched_limit: Duration::from_secs(60),
         }
     }
 }
@@ -78,6 +82,7 @@ pub struct Spec {
     pub workspace: Workspace,
     /// model is a re:agent catalog model; a session keeps it for its whole life.
     pub model: String,
+    /// effort is one the catalog lists for the model, or None for the model's default.
     pub effort: Option<String>,
     /// instructions replace re:agent's own rules, up to 32 KiB.
     pub instructions: Option<String>,
@@ -109,6 +114,10 @@ pub struct Permissions {
     /// commands offers `exec` and `git_do`.
     pub commands: bool,
     pub web_search: bool,
+    /// agents offers re:agent's built-in agents, which the model starts and directs itself.
+    /// They may run on models other than the session's, and have no host tools.
+    #[serde(default)]
+    pub agents: bool,
 }
 
 impl Default for Permissions {
@@ -117,6 +126,7 @@ impl Default for Permissions {
             read_only: false,
             commands: true,
             web_search: false,
+            agents: false,
         }
     }
 }
@@ -221,6 +231,36 @@ pub(crate) fn error(code: &str, message: impl Into<String>) -> Error {
     }
 }
 
+/// Check_model refuses a model or effort re:agent's catalog does not list, which re:agent
+/// itself would accept and the provider then fail on every Run.
+fn check_model(model: &str, effort: Option<&str>) -> Result<(), Error> {
+    let info = reagent::catalog::model_info(model);
+    if info.is_null() {
+        let models = reagent::catalog::models();
+        let models = models.as_array().into_iter().flatten();
+        let known: Vec<&str> = models.filter_map(|m| m["id"].as_str()).collect();
+        return Err(error(
+            "invalid_argument",
+            format!(
+                "re:agent has no model {model:?}; it has {}",
+                known.join(", ")
+            ),
+        ));
+    }
+    let efforts = info["efforts"].as_array().into_iter().flatten();
+    let efforts: Vec<&str> = efforts.filter_map(Value::as_str).collect();
+    match effort {
+        Some(effort) if !efforts.contains(&effort) => Err(error(
+            "invalid_argument",
+            format!(
+                "{model} has no effort {effort:?}; it has {}",
+                efforts.join(", ")
+            ),
+        )),
+        _ => Ok(()),
+    }
+}
+
 /// Reactor is the consumer's handle; clones share it.
 #[derive(Clone)]
 pub struct Reactor {
@@ -238,7 +278,7 @@ pub(crate) struct Inner {
     pub(crate) handler: Mutex<Option<Arc<ToolHandler>>>,
     listening: Mutex<bool>,
     /// lock is held for as long as this reactor has `dir` open.
-    _lock: std::fs::File,
+    _lock: watch::Lock,
 }
 
 impl Inner {
@@ -270,14 +310,7 @@ impl Reactor {
                 ),
             ));
         }
-        let lock = std::fs::File::create(config.dir.join("lock"))
-            .map_err(|e| error("unavailable", format!("open the lock file: {e}")))?;
-        if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
-            return Err(error(
-                "busy",
-                format!("another reactor has {} open", config.dir.display()),
-            ));
-        }
+        let lock = watch::claim(&config.dir)?;
         let db = Registry::open(&config.dir.join("reactor.db"))?;
         let inner = Arc::new(Inner {
             config,
@@ -344,9 +377,7 @@ impl Reactor {
 
     /// Start makes the session's worktree, starts its process and returns its ID.
     pub fn start(&self, spec: Spec) -> Result<String, Error> {
-        if spec.model.trim().is_empty() {
-            return Err(error("invalid_argument", "the spec names no model"));
-        }
+        check_model(&spec.model, spec.effort.as_deref())?;
         let inner = &self.inner;
         let id = reagent::types::new_id();
         let (workspace, branch) = match &spec.workspace {
@@ -370,23 +401,15 @@ impl Reactor {
         }
         let gate = inner.gate(&id);
         let _held = gate.lock().unwrap();
-        let launch = seat::Launch {
-            session: id.clone(),
-            reactor_socket: inner.config.dir.join("host.sock"),
-            idle_ms: inner.config.idle_exit.as_millis() as u64,
-            open: Some(seat::Open {
-                workspace: workspace.clone(),
-                model: spec.model.clone(),
-                effort: spec.effort.clone(),
-                instructions: spec.instructions.clone(),
-                read_only: spec.permissions.read_only,
-                exec: spec.permissions.commands,
-                web_search: spec.permissions.web_search,
-                host_tools: spec.host_tools.clone(),
-            }),
-            resume: None,
-        };
-        match self.spawn(&id, &launch) {
+        let opening = seat::Opening::New(seat::Open {
+            workspace: workspace.clone(),
+            model: spec.model.clone(),
+            effort: spec.effort.clone(),
+            instructions: spec.instructions.clone(),
+            permissions: spec.permissions,
+            host_tools: spec.host_tools.clone(),
+        });
+        match self.spawn(&id, opening) {
             Ok(_) => Ok(id),
             Err(e) => {
                 let row = inner.db.lock().unwrap().session(&id)?.unwrap();
@@ -401,12 +424,19 @@ impl Reactor {
         }
     }
 
-    /// Spawn starts a seat with `launch` and follows it. The caller holds the session's gate.
-    fn spawn(&self, id: &str, launch: &seat::Launch) -> Result<Arc<Seat>, Error> {
+    /// Spawn starts a seat for `opening` and follows it. The caller holds the session's gate.
+    fn spawn(&self, id: &str, opening: seat::Opening) -> Result<Arc<Seat>, Error> {
         let inner = &self.inner;
+        let launch = seat::Launch {
+            session: id.into(),
+            dir: inner.config.dir.clone(),
+            idle_exit: inner.config.idle_exit,
+            unwatched_limit: inner.config.unwatched_limit,
+            opening,
+        };
         let log = inner.config.dir.join("logs").join(format!("{id}.log"));
         let ready =
-            process::launch(&inner.config, &log, launch).map_err(|e| error("unavailable", e))?;
+            process::launch(&inner.config, &log, &launch).map_err(|e| error("unavailable", e))?;
         let seat = Arc::new(Seat::new(
             ready.pid,
             ready.agent.clone(),
@@ -443,14 +473,7 @@ impl Reactor {
         let agent = row
             .agent
             .ok_or_else(|| error("unavailable", format!("session {id} never opened")))?;
-        let launch = seat::Launch {
-            session: id.into(),
-            reactor_socket: self.inner.config.dir.join("host.sock"),
-            idle_ms: self.inner.config.idle_exit.as_millis() as u64,
-            open: None,
-            resume: Some(agent),
-        };
-        self.spawn(id, &launch)
+        self.spawn(id, seat::Opening::Resume(agent))
     }
 
     /// Ready is `ensure` for a call that admits a command: an opening near re:agent's
@@ -491,12 +514,7 @@ impl Reactor {
     }
 
     fn row(&self, id: &str) -> Result<Row, Error> {
-        self.inner
-            .db
-            .lock()
-            .unwrap()
-            .session(id)?
-            .ok_or_else(|| error("not_found", format!("no session {id}")))
+        viewer::row(&self.inner.db.lock().unwrap(), id)
     }
 
     /// Stop cancels the session's live work and ends its process; the session stays resumable.
@@ -557,44 +575,12 @@ impl Reactor {
 
     /// List describes the sessions carrying every one of `labels`, oldest first.
     pub fn list(&self, labels: &Labels) -> Result<Vec<SessionInfo>, Error> {
-        let rows = self.inner.db.lock().unwrap().sessions(labels)?;
-        rows.into_iter().map(|row| self.info(row)).collect()
+        viewer::list(&self.inner.db.lock().unwrap(), labels)
     }
 
     /// Status describes one session.
     pub fn status(&self, id: &str) -> Result<SessionInfo, Error> {
-        let row = self.row(id)?;
-        self.info(row)
-    }
-
-    fn info(&self, row: Row) -> Result<SessionInfo, Error> {
-        let (labels, working) = {
-            let db = self.inner.db.lock().unwrap();
-            (db.labels(&row.id)?, !db.unended(&row.id)?.is_empty())
-        };
-        let state = match row.state.as_str() {
-            "starting" => State::Starting,
-            "stopped" => State::Stopped,
-            "lost" => State::Lost,
-            "retired" => State::Retired,
-            _ if working => State::Working,
-            _ => State::Idle,
-        };
-        let branch = match &row.spec.workspace {
-            Workspace::Worktree { branch, .. } => Some(branch.clone()),
-            Workspace::Existing(_) => None,
-        };
-        Ok(SessionInfo {
-            id: row.id,
-            state,
-            labels,
-            model: row.spec.model,
-            workspace: row.workspace,
-            branch,
-            // The registry clears the pid together with the `process_exited` event.
-            pid: row.pid,
-            agent_session: row.agent,
-        })
+        viewer::status(&self.inner.db.lock().unwrap(), id)
     }
 
     /// Send gives the session a message. It starts a Run, or queues behind the one in
@@ -738,12 +724,7 @@ impl Reactor {
     /// Read returns a page of the session's history ending before Entry `before`, or its
     /// latest page; the page's `start` is the `before` of the page preceding it.
     pub fn read(&self, id: &str, before: Option<u64>) -> Result<SavedEntryPage, Error> {
-        let row = self.row(id)?;
-        let agent = row
-            .agent
-            .ok_or_else(|| error("unavailable", format!("session {id} never opened")))?;
-        process::entries(&self.inner.config, &agent, before, HISTORY_PAGE)
-            .map_err(|e| error("unavailable", e))
+        viewer::read(&self.inner.config, &self.inner.db, id, before)
     }
 
     /// Set_prices replaces the price table, by model; usage is priced when it is recorded.

@@ -301,7 +301,8 @@ fn record(inner: &Inner, id: &str, run: &RunRef, mut end: RunEnd) {
     inner.changed.notify_all();
 }
 
-fn ended(run: &RunRef, status: &str, reason: &str) -> RunEnd {
+/// Ended is the end of a Run that left no result of its own.
+pub(crate) fn ended(run: &RunRef, status: &str, reason: &str) -> RunEnd {
     RunEnd {
         run: run.run_id.clone(),
         status: status.into(),
