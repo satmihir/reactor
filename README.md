@@ -184,6 +184,15 @@ worktrees in temporary repositories under `/tmp` (to keep socket paths short on 
 seat processes. Consumer restarts are tested by running a test as a child consumer and killing
 it.
 
+`tests/live.rs` is one opt-in run against a real model, and it spends real tokens: about a
+tenth of a cent with `gpt-6-luna`, under a $1 budget. It needs re:agent credentials on the
+machine, either an API key in the environment or `reagent login`. `cargo test` skips it. Run it
+with:
+
+```bash
+REACTOR_LIVE=1 cargo test --test live -- --ignored --no-capture
+```
+
 ## License
 
 Apache License 2.0; see [LICENSE](LICENSE).
