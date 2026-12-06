@@ -1,0 +1,189 @@
+# reactor
+
+reactor runs many [re:agent](https://github.com/satmihir/re-agent) Sessions for one consumer
+that embeds it. A **session** is a re:agent Session, the process that serves it, the git
+worktree it works in, and labels: opaque key/value strings only the consumer interprets.
+reactor starts, stops and resumes sessions, hands their host-tool calls to the consumer, keeps
+one durable event stream across all of them, and meters what they spend.
+
+reactor is a library, not a daemon, and has no UI. It knows nothing about what sessions are
+for: no units, roles, tasks or gates. Its API blocks and runs on threads, as re:agent's does.
+
+## Embedding it
+
+```toml
+[dependencies]
+reactor = { git = "…", rev = "…" }
+```
+
+Sessions run in **seat** processes, which reactor starts. A seat is a mode of a binary: either
+reactor's own (`reactor seat`), or the consumer's, dispatching to the library:
+
+```rust
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.first().map(String::as_str) == Some("reactor-seat") {
+        std::process::exit(reactor::seat::main(&args[1..]));
+    }
+    // … the consumer's own program …
+}
+```
+
+Then:
+
+```rust
+use reactor::{Config, Reactor, Spec, Workspace, Permissions, HostToolOutcome};
+
+let exe = std::env::current_exe()?;
+let mut config = Config::new(data_dir.join("reactor"), vec![exe.into(), "reactor-seat".into()]);
+config.seat_env = vec![("REAGENT_OPENAI_BASE_URL".into(), endpoint.into())]; // optional
+let reactor = Reactor::open(config)?;
+reactor.on_tool(|call| HostToolOutcome { ok: true, message: String::new(), data: answer(call) })?;
+
+let id = reactor.start(Spec {
+    workspace: Workspace::Worktree { repo: repo.into(), base: "main".into(), branch: "fix-auth".into() },
+    model: "gpt-6.1-sol".into(),
+    effort: None,
+    instructions: Some("…".into()),
+    permissions: Permissions { read_only: false, commands: true, web_search: false },
+    host_tools: vec![/* reactor::HostTool { name, description, input_schema, read_only } */],
+    labels: [("unit".into(), "auth".into())].into(),
+})?;
+let run = reactor.send(&id, "Fix the failing login test.", None)?;
+let end = reactor.wait(&id, &run)?; // status, reason, reply, steps, tool_calls, usage, cost
+```
+
+Call `on_tool` right after `open`, even before starting anything: after a restart, seats are
+already waiting to hand over calls that the previous consumer never answered.
+
+Seats inherit the consumer's environment, plus `seat_env`. Provider endpoints and credentials
+are process environment in re:agent, not per Session, so they belong there.
+
+## Surface
+
+| Call | What it does |
+|---|---|
+| `Reactor::open(config)` | Opens reactor's folder (one reactor at a time). Follows sessions whose seats still run and settles the ones whose seats ended while no reactor was watching. |
+| `on_tool(handler)` | One handler for every host-tool call, given the session ID and labels. |
+| `start(spec)` | Makes the worktree, starts the seat, returns the session ID. |
+| `stop(id)` | Cancels live work and ends the process. The session can resume. |
+| `retire(id, remove_worktree)` | Ends the session for good. Removes the worktree reactor made if asked, and keeps the branch. |
+| `list(labels)`, `status(id)` | Sessions carrying every given label, oldest first; state, pid, workspace, branch. |
+| `send(id, text, note)` | Starts a Run, or queues it behind the one in progress. Returns the Run ID. |
+| `steer(id, run, text)` | Guidance for the Run in progress, applied at its next settled boundary. |
+| `ask(id, question)` | A side question without tools that never enters history. Returns the answer. |
+| `cancel(id, run)`, `wait(id, run)` | Cancel a Run; wait for its `RunEnd`. |
+| `events(cursor, labels, wait)` | Events after `cursor` across all sessions, waiting up to `wait` for one. |
+| `read(id, before)` | A page of a session's history (re:agent `EntryView`s) ending before `before`. |
+| `set_prices(table)`, `set_budget(dollars)`, `usage(labels)` | Metering; see below. |
+
+There is no resume call. Any call that needs a process starts one, so a stopped, lost or idle
+session resumes on its next `send`, `ask` or `steer`.
+
+### States
+
+`starting` → `idle` ⇄ `working`, then `stopped` (by `stop`, resumable), `lost` (the process died
+during a Run, whose effects are unknown; nothing is retried), and `retired` (final). An `idle`
+session's process may have exited; it starts again on the next call.
+
+### Events
+
+One append-only stream with a single sequence across sessions. Each event has `seq`, `at_ms`,
+`session`, `labels`, `kind` and a JSON `payload`. Label filters match sessions carrying every
+given label; events of no session (the budget's) always match.
+
+| Kind | Source | Payload |
+|---|---|---|
+| `session_started`, `session_stopped`, `session_retired`, `session_lost` | reactor | workspace, branch, model / – / worktree_removed, reason / run |
+| `process_started`, `process_exited` | reactor | pid / pid, reason (`idle`, `stop`, `retire`, `reopen`, `exited`) |
+| `run_changed` | re:agent change events | run, state, activity |
+| `run_ended` | re:agent Run result | run, status, reason, reply, steps, tool_calls, usage, cost |
+| `compaction` | re:agent change events | run, status, reason, replaced_entries |
+| `tool_call`, `host_tool_call`, `tool_result`, `reply` | re:agent history | run, call_id, name, arguments / ok, code, message, effect / text |
+| `history_rewritten` | reactor | entries: history was rewritten (such as by compaction) and reactor skipped past it |
+| `usage_gap` | metering | source, unreported_attempts |
+| `budget_exhausted`, `budget_raised` | metering | budget, spent |
+
+Text copied from history is clipped to 4 KiB; `read` has the full text.
+
+reactor follows each running seat with re:agent's waiting event read (no busy polling) and
+turns history Entries into events from a position it saves together with the events, so a
+restarted consumer neither repeats nor skips them. When a seat's process ends with Runs that
+reactor never saw end, reactor reads what re:agent saved. If the Session was mid-step, the Run
+in progress is `lost` and the Runs queued behind it are `cancelled`. Otherwise the latest Run's
+end is taken from the saved Session.
+
+reactor never uses the pid to tell whether a seat is alive. A dead seat's pid can still answer
+`kill(pid, 0)`, as a zombie or after the kernel gives it to another process. A killed seat's
+socket can also still accept a connection while the process is being torn down. So a seat is
+alive only if it answers a request on its socket. A seat is gone once re:agent's lease on its
+Session is released, which happens when the process holding the lease exits. A seat is sent
+SIGTERM (by `stop`, `retire`, `reopen` and the idle exit) or SIGKILL (if it has not ended a
+minute later) only while it still answers or still holds that lease. A pid that now belongs
+to another process is never signalled.
+
+### Metering
+
+- re:agent counts tokens, not dollars. reactor charges what the session's running total
+  (`SessionSnapshot.usage`, which covers Runs and compaction) has grown since it last read it.
+  Side questions are outside that total, so `ask` charges their usage separately. Nothing is
+  counted twice. If the total shrinks because a process died before saving, what was charged
+  stays charged and growth from the new total is charged again.
+- Usage is priced when recorded, at the session's model, from `set_prices` (dollars per
+  million input, cached-input and output tokens; reasoning is output). Usage of a model with no
+  price is recorded with no dollars, and `UsageRow.priced` is false.
+- Where re:agent's usage is incomplete, reactor records the gap rather than guessing:
+  `UsageRow.known` is false, unreported attempts are counted, and a `usage_gap` event is
+  emitted.
+- `set_budget(Some(dollars))` caps priced spending across all sessions. When spending reaches
+  it, reactor records `budget_exhausted`, cancels every live Run, and refuses `send`, `steer`
+  and `ask` with `budget_exhausted` until the budget is raised (`budget_raised`). Usage is only
+  known after each model response, so spending can overshoot the budget by the responses in
+  flight.
+
+### Processes
+
+- Each seat runs in its own process group and outlives the consumer. reactor finds seats again
+  from its registry when it reopens.
+- A seat exits after `config.idle_exit` (default ten minutes) with nothing to do. re:agent's
+  `serve` counts reactor's waiting event read as activity, so while reactor follows a seat it
+  ends the seat itself; the seat's own timer covers the time when no reactor runs.
+- re:agent keeps at most 256 command receipts per opening. After 224 commands (messages,
+  questions, steers), reactor closes and reopens the session at its next idle moment. A
+  consumer that keeps a Run queued without pause past 256 commands gets re:agent's
+  `resource_exhausted`.
+- A seat forwards host-tool calls over `dir/host.sock`. If reactor is unreachable, the seat
+  keeps the Run waiting and tries again for up to a minute, sending the same `call_id`. An
+  answered call is stored and never asked again; one handed out and never answered comes back
+  with `retry: true`.
+- reactor never merges or pushes. It makes the worktree on the branch the consumer names and,
+  when asked, removes it on retire.
+
+### Files
+
+`dir/reactor.db` (SQLite: sessions, labels, Runs, events, usage, host-tool calls, settings),
+`dir/host.sock`, `dir/lock`, `dir/logs/<session>.log` (seat stderr), `dir/worktrees/<session>`.
+re:agent keeps its checkpoints in its own cache folder, in the seats' environment.
+
+## Left out on purpose
+
+Approving access to other folders, a Claude Code backend, streaming reply previews, a model
+proxy, and any sandbox.
+
+## Development
+
+The toolchain is pinned to Rust 1.99.1 (`rust-toolchain.toml`), as re:agent's is. re:agent is
+pinned by git revision in `Cargo.toml`.
+
+```bash
+cargo fmt --check && cargo test --locked
+```
+
+The tests run offline with no API key. They use a loopback server playing the model, real git
+worktrees in temporary repositories under `/tmp` (to keep socket paths short on macOS), and real
+seat processes. Consumer restarts are tested by running a test as a child consumer and killing
+it.
+
+## License
+
+Apache License 2.0; see [LICENSE](LICENSE).

@@ -1,0 +1,8 @@
+/target
+
+# reactor's state, should a Config.dir ever point inside the checkout
+*.db
+*.db-wal
+*.db-shm
+*.sock
+*.log
