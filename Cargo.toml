@@ -5,7 +5,7 @@ edition = "2021"
 license = "Apache-2.0"
 
 [dependencies]
-reagent = { git = "https://github.com/satmihir/re-agent", rev = "f20043853b113c76c8746731d11b642ff82d4a84" }
+reagent = { git = "https://github.com/satmihir/re-agent", rev = "b7623c3881837ea331ba0b8de8dfa7372cb0b1ce" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 rusqlite = { version = "0.32", features = ["bundled"] }
