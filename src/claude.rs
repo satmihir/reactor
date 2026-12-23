@@ -230,6 +230,55 @@ pub(crate) struct Saved {
     pub modified_at_ms: u64,
 }
 
+impl Saved {
+    fn new(session: &str, claude_session: &str, open: Open, started: bool) -> Self {
+        Self {
+            session: session.into(),
+            claude_session: claude_session.into(),
+            model: open.model.clone(),
+            open,
+            started,
+            phase: "idle".into(),
+            last_status: String::new(),
+            last_reason: String::new(),
+            first_message: String::new(),
+            entries: 0,
+            usage: BTreeMap::new(),
+            child: None,
+            modified_at_ms: now_ms(),
+        }
+    }
+}
+
+/// Adopt makes the folder of a session Claude Code already has, so a seat resumes it. Its
+/// history here starts empty, since Claude Code's own transcript is never read.
+pub(crate) fn adopt(
+    dir: &Path,
+    session: &str,
+    claude_session: &str,
+    open: Open,
+) -> Result<(), String> {
+    // The ID names a folder here and goes on Claude Code's command line.
+    let uuid = claude_session.len() == 36
+        && claude_session.bytes().enumerate().all(|(i, b)| match i {
+            8 | 13 | 18 | 23 => b == b'-',
+            _ => b.is_ascii_hexdigit(),
+        });
+    if !uuid {
+        return Err(format!(
+            "{claude_session:?} is not a Claude Code session ID"
+        ));
+    }
+    let folder = folder(dir, claude_session);
+    std::fs::create_dir_all(&folder).map_err(|e| format!("make {}: {e}", folder.display()))?;
+    let saved = Saved::new(session, claude_session, open, true);
+    std::fs::write(
+        folder.join("state.json"),
+        serde_json::to_vec(&saved).unwrap(),
+    )
+    .map_err(|e| format!("write in {}: {e}", folder.display()))
+}
+
 /// Folder is where a Claude Code session's seat keeps its files.
 pub(crate) fn folder(dir: &Path, claude_session: &str) -> PathBuf {
     dir.join("claude").join(claude_session)
@@ -1736,21 +1785,7 @@ pub(crate) fn serve(launch: Launch) -> Result<(), String> {
                     program.program.display()
                 ));
             }
-            let saved = Saved {
-                session: launch.session.clone(),
-                claude_session: id,
-                model: open.model.clone(),
-                open,
-                started: false,
-                phase: "idle".into(),
-                last_status: String::new(),
-                last_reason: String::new(),
-                first_message: String::new(),
-                entries: 0,
-                usage: BTreeMap::new(),
-                child: None,
-                modified_at_ms: now_ms(),
-            };
+            let saved = Saved::new(&launch.session, &id, open, false);
             (folder, saved)
         }
         Opening::Resume(id) => {

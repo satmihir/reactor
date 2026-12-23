@@ -1,7 +1,7 @@
 use crate::registry::{Registry, Row};
 use crate::{
-    error, process, Config, Error, Event, Labels, SavedEntryPage, SessionInfo, State, UsageRow,
-    Workspace,
+    claude, error, process, Config, Error, Event, Harness, Labels, SavedEntryPage, SavedSession,
+    SessionInfo, State, UsageRow, Workspace,
 };
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -67,6 +67,11 @@ impl Viewer {
         }
     }
 
+    /// Saved is `Reactor::saved`.
+    pub fn saved(&self, id: &str) -> Result<Option<SavedSession>, Error> {
+        saved(&self.config, &self.db, id)
+    }
+
     /// Read is `Reactor::read`.
     pub fn read(&self, id: &str, before: Option<u64>) -> Result<SavedEntryPage, Error> {
         read(&self.config, &self.db, id, before)
@@ -86,6 +91,23 @@ pub(crate) fn list(db: &Registry, labels: &Labels) -> Result<Vec<SessionInfo>, E
 
 pub(crate) fn status(db: &Registry, id: &str) -> Result<SessionInfo, Error> {
     info(db, row(db, id)?)
+}
+
+pub(crate) fn saved(
+    config: &Config,
+    db: &Mutex<Registry>,
+    id: &str,
+) -> Result<Option<SavedSession>, Error> {
+    let row = row(&db.lock().unwrap(), id)?;
+    let Some(agent) = row.agent else {
+        return Ok(None);
+    };
+    // Reactor's folder is the same one whoever reads it; only re:agent's store depends on the
+    // seats' environment.
+    if row.spec.harness == Harness::ClaudeCode {
+        return Ok(claude::saved(&config.dir, &agent));
+    }
+    process::saved(config, &agent).map_err(|e| error("unavailable", e))
 }
 
 pub(crate) fn read(

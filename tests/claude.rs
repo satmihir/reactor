@@ -4,7 +4,7 @@
 mod common;
 
 use common::*;
-use reactor::{Config, Harness, HostToolOutcome, Labels, Price, Spec, State};
+use reactor::{Config, Harness, HostToolOutcome, Labels, Price, Reactor, Spec, State, Workspace};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -473,6 +473,37 @@ fn a_session_claude_code_already_saved_is_resumed_instead_of_made() {
     assert_eq!(starts.len(), 2);
     assert!(args(&starts[0]).contains(&"--session-id"));
     assert!(args(&starts[1]).contains(&"--resume"));
+}
+
+#[test]
+fn an_adopted_claude_code_session_goes_on_with_its_memory() {
+    let f = Fixture::with(claude);
+    let first = f.reactor.start(claude_spec(&f.repo, "elsewhere")).unwrap();
+    let run = f.reactor.send(&first, "Remember this.", None).unwrap();
+    f.reactor.wait(&first, &run).unwrap();
+    f.reactor.stop(&first).unwrap();
+    let info = f.reactor.status(&first).unwrap();
+    let agent = info.agent_session.unwrap();
+
+    let mut config = config(f.root.path(), &f.provider.url);
+    claude(&mut config);
+    config.dir = f.root.path().join("second");
+    let second = Reactor::open(config).unwrap();
+    let mut spec = claude_spec(&f.repo, "unused");
+    spec.workspace = Workspace::Existing(info.workspace);
+    let refused = second.adopt(spec.clone(), "../elsewhere").unwrap_err();
+    assert_eq!(refused.code, "invalid_argument", "{refused}");
+    let id = second.adopt(spec, &agent).unwrap();
+    assert_eq!(second.status(&id).unwrap().state, State::Idle);
+    let run = second.send(&id, "REPEAT", None).unwrap();
+    let end = second.wait(&id, &run).unwrap();
+    assert_eq!(end.reply, "Remembered: Remember this.", "{}", end.reason);
+    let saved = second.saved(&id).unwrap().unwrap();
+    assert_eq!(
+        (saved.session_id, saved.last_status),
+        (agent, "completed".into())
+    );
+    second.stop(&id).unwrap();
 }
 
 #[test]
