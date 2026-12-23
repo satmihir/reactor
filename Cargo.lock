@@ -1020,7 +1020,7 @@ dependencies = [
 [[package]]
 name = "reagent"
 version = "0.1.0"
-source = "git+https://github.com/satmihir/re-agent?rev=2deb332d196105ae4af4789e11eb5f0cc25c7505#2deb332d196105ae4af4789e11eb5f0cc25c7505"
+source = "git+https://github.com/satmihir/re-agent?rev=b90d5aef3192102ca91e61492d475aed010a9242#b90d5aef3192102ca91e61492d475aed010a9242"
 dependencies = [
  "base64 0.22.1",
  "bytes",
