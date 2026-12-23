@@ -1,4 +1,4 @@
-use crate::{host_tools, watch, Permissions};
+use crate::{claude, host_tools, watch, Harness, Permissions};
 use reagent::session_api::{
     open_session, read_saved_entries, resume_session, saved_sessions, HostTool, SessionOptions,
 };
@@ -19,6 +19,12 @@ pub(crate) struct Launch {
     pub idle_exit: Duration,
     pub unwatched_limit: Duration,
     pub opening: Opening,
+    /// harness is the agent program this seat runs.
+    #[serde(default)]
+    pub harness: Harness,
+    /// claude says how to run Claude Code, for a seat of that harness.
+    #[serde(default)]
+    pub claude: Option<claude::Program>,
 }
 
 /// Opening starts a new re:agent Session or resumes the one with this ID.
@@ -28,9 +34,12 @@ pub(crate) enum Opening {
     Resume(String),
 }
 
-/// Open is the part of `SessionOptions` reactor chooses; the seat fills in the rest.
-#[derive(Debug, Serialize, Deserialize)]
+/// Open is how a new session opens: the part of re:agent's `SessionOptions` reactor chooses,
+/// or what a Claude Code seat turns into Claude Code's options.
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) struct Open {
+    #[serde(default)]
+    pub harness: Harness,
     pub workspace: PathBuf,
     pub model: String,
     pub effort: Option<String>,
@@ -40,15 +49,27 @@ pub(crate) struct Open {
 }
 
 /// Main runs the seat program with the arguments that follow its name and returns the exit
-/// status. With no arguments it serves the session named on stdin; `saved ID` and
-/// `entries ID BEFORE LIMIT` print what re:agent's store holds, as JSON, so reactor reads the
-/// same store its seats write whatever environment they were given.
+/// status. With no arguments it serves the session named on stdin. `saved ID [DIR]` and
+/// `entries ID BEFORE LIMIT [DIR]` print what is stored for a session, as JSON: a Claude Code
+/// session's from reactor's folder `DIR`, any other from re:agent's store, so reactor reads the
+/// same store its seats write whatever environment they were given. `mcp DIR SESSION TOOLS`
+/// is the program a Claude Code seat gives Claude Code to reach the consumer's host tools.
 pub fn main(args: &[String]) -> i32 {
     let result = match args {
         [] => seat(),
-        [mode, id] if mode == "saved" => saved(id),
-        [mode, id, before, limit] if mode == "entries" => entries(id, before, limit),
-        _ => Err("usage: seat | seat saved ID | seat entries ID BEFORE|- LIMIT".into()),
+        [mode, id] if mode == "saved" => saved(id, None),
+        [mode, id, dir] if mode == "saved" => saved(id, Some(dir)),
+        [mode, id, before, limit] if mode == "entries" => entries(id, before, limit, None),
+        [mode, id, before, limit, dir] if mode == "entries" => {
+            entries(id, before, limit, Some(dir))
+        }
+        [mode, dir, session, tools] if mode == "mcp" => {
+            claude::bridge(dir.as_ref(), session, tools.as_ref())
+        }
+        _ => Err(
+            "usage: seat | seat saved ID [DIR] | seat entries ID BEFORE|- LIMIT [DIR] | seat mcp DIR SESSION TOOLS"
+                .into(),
+        ),
     };
     match result {
         Ok(()) => 0,
@@ -67,6 +88,9 @@ fn seat() -> Result<(), String> {
         .map_err(|e| format!("read the launch line: {e}"))?;
     let launch: Launch =
         serde_json::from_str(&line).map_err(|e| format!("not a launch line: {e}"))?;
+    if launch.harness == Harness::ClaudeCode {
+        return claude::serve(launch);
+    }
     let api = match launch.opening {
         Opening::New(open) => open_session(SessionOptions {
             workspace: open.workspace,
@@ -98,14 +122,18 @@ fn seat() -> Result<(), String> {
     reagent::session_socket::serve(api, launch.idle_exit)
 }
 
-fn saved(id: &str) -> Result<(), String> {
+fn saved(id: &str, dir: Option<&String>) -> Result<(), String> {
+    if let Some(found) = dir.and_then(|dir| claude::saved(dir.as_ref(), id)) {
+        println!("{}", serde_json::to_string(&Some(found)).unwrap());
+        return Ok(());
+    }
     let saved = saved_sessions().map_err(|e| e.message)?;
     let found = saved.into_iter().find(|s| s.session_id == id);
     println!("{}", serde_json::to_string(&found).unwrap());
     Ok(())
 }
 
-fn entries(id: &str, before: &str, limit: &str) -> Result<(), String> {
+fn entries(id: &str, before: &str, limit: &str, dir: Option<&String>) -> Result<(), String> {
     let before = match before {
         "-" => None,
         n => Some(n.parse().map_err(|_| format!("{n} is not a position"))?),
@@ -113,6 +141,10 @@ fn entries(id: &str, before: &str, limit: &str) -> Result<(), String> {
     let limit = limit
         .parse()
         .map_err(|_| format!("{limit} is not a limit"))?;
+    if let Some(page) = dir.and_then(|dir| claude::entries(dir.as_ref(), id, before, limit)) {
+        println!("{}", serde_json::to_string(&page?).unwrap());
+        return Ok(());
+    }
     let page = read_saved_entries(id, before, limit).map_err(|e| e.message)?;
     println!("{}", serde_json::to_string(&page).unwrap());
     Ok(())

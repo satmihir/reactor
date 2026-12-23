@@ -3,6 +3,7 @@
 //! reactor starts, stops and resumes sessions, hands their host-tool calls to the consumer,
 //! keeps one durable event stream across them, and meters what they spend.
 
+mod claude;
 mod client;
 mod follow;
 mod host_tools;
@@ -60,6 +61,36 @@ pub struct Config {
     /// unwatched_limit is how long a seat's Runs go on with no reactor open to meter them
     /// before the seat cancels them. A running seat keeps the limit it was started with.
     pub unwatched_limit: Duration,
+    /// claude says how seats of the Claude Code harness run Claude Code.
+    pub claude: Claude,
+}
+
+/// Claude says how seats of the Claude Code harness run Claude Code.
+#[derive(Clone, Debug)]
+pub struct Claude {
+    /// program is the Claude Code executable, looked up on the seat's PATH when it is a bare
+    /// name. reactor never installs it or signs it in.
+    pub program: OsString,
+    /// env is added to Claude Code's environment. Before it is, every inherited variable whose
+    /// name starts with `ANTHROPIC_` or `CLAUDE` is taken out, except `CLAUDE_CODE_OAUTH_TOKEN`
+    /// and `CLAUDE_CONFIG_DIR`, so that Claude Code signs in with the subscription it was
+    /// logged in to and not with a key the consumer happens to hold. Name a key or an endpoint
+    /// here to use one on purpose.
+    pub env: Vec<(OsString, OsString)>,
+    /// setting_sources is Claude Code's `--setting-sources`: which of the user's, the
+    /// project's and the local settings it loads. The default, `project`, reads the
+    /// workspace's own CLAUDE.md and settings and nothing of the user's.
+    pub setting_sources: String,
+}
+
+impl Default for Claude {
+    fn default() -> Self {
+        Self {
+            program: "claude".into(),
+            env: Vec::new(),
+            setting_sources: "project".into(),
+        }
+    }
 }
 
 impl Config {
@@ -72,19 +103,38 @@ impl Config {
             seat_env: Vec::new(),
             idle_exit: Duration::from_secs(600),
             unwatched_limit: Duration::from_secs(60),
+            claude: Claude::default(),
         }
     }
+}
+
+/// Harness is the agent program a session runs.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Harness {
+    /// Reagent is re:agent, built into the seat program.
+    #[default]
+    Reagent,
+    /// ClaudeCode is the Claude Code program the user installed and signed in to, which the
+    /// seat runs and drives.
+    ClaudeCode,
 }
 
 /// Spec says what session `start` makes.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Spec {
+    /// harness is the agent program; a session keeps it for its whole life.
+    #[serde(default)]
+    pub harness: Harness,
     pub workspace: Workspace,
-    /// model is a re:agent catalog model; a session keeps it for its whole life.
+    /// model is a re:agent catalog model, or for Claude Code one of its model names (`fable`,
+    /// `opus`, `sonnet`, `haiku` or a full `claude-…` ID); a session keeps it for its whole life.
     pub model: String,
-    /// effort is one the catalog lists for the model, or None for the model's default.
+    /// effort is one the catalog lists for the model, or None for the model's default. Claude
+    /// Code takes `low`, `medium`, `high`, `xhigh` or `max`.
     pub effort: Option<String>,
-    /// instructions replace re:agent's own rules, up to 32 KiB.
+    /// instructions replace re:agent's own rules, up to 32 KiB. Claude Code keeps its own
+    /// rules and is given these after them.
     pub instructions: Option<String>,
     pub permissions: Permissions,
     /// host_tools are tools the consumer answers through `on_tool`.
@@ -231,9 +281,12 @@ pub(crate) fn error(code: &str, message: impl Into<String>) -> Error {
     }
 }
 
-/// Check_model refuses a model or effort re:agent's catalog does not list, which re:agent
-/// itself would accept and the provider then fail on every Run.
-fn check_model(model: &str, effort: Option<&str>) -> Result<(), Error> {
+/// Check_model refuses a model or effort the harness does not have. re:agent's catalog decides
+/// for re:agent, which would itself accept anything and let the provider fail on every Run.
+fn check_model(harness: Harness, model: &str, effort: Option<&str>) -> Result<(), Error> {
+    if harness == Harness::ClaudeCode {
+        return claude::check_model(model, effort).map_err(|e| error("invalid_argument", e));
+    }
     let info = reagent::catalog::model_info(model);
     if info.is_null() {
         let models = reagent::catalog::models();
@@ -377,7 +430,7 @@ impl Reactor {
 
     /// Start makes the session's worktree, starts its process and returns its ID.
     pub fn start(&self, spec: Spec) -> Result<String, Error> {
-        check_model(&spec.model, spec.effort.as_deref())?;
+        check_model(spec.harness, &spec.model, spec.effort.as_deref())?;
         let inner = &self.inner;
         let id = reagent::types::new_id();
         let (workspace, branch) = match &spec.workspace {
@@ -402,6 +455,7 @@ impl Reactor {
         let gate = inner.gate(&id);
         let _held = gate.lock().unwrap();
         let opening = seat::Opening::New(seat::Open {
+            harness: spec.harness,
             workspace: workspace.clone(),
             model: spec.model.clone(),
             effort: spec.effort.clone(),
@@ -409,7 +463,7 @@ impl Reactor {
             permissions: spec.permissions,
             host_tools: spec.host_tools.clone(),
         });
-        match self.spawn(&id, opening) {
+        match self.spawn(&id, spec.harness, opening) {
             Ok(_) => Ok(id),
             Err(e) => {
                 let row = inner.db.lock().unwrap().session(&id)?.unwrap();
@@ -425,7 +479,12 @@ impl Reactor {
     }
 
     /// Spawn starts a seat for `opening` and follows it. The caller holds the session's gate.
-    fn spawn(&self, id: &str, opening: seat::Opening) -> Result<Arc<Seat>, Error> {
+    fn spawn(
+        &self,
+        id: &str,
+        harness: Harness,
+        opening: seat::Opening,
+    ) -> Result<Arc<Seat>, Error> {
         let inner = &self.inner;
         let launch = seat::Launch {
             session: id.into(),
@@ -433,6 +492,8 @@ impl Reactor {
             idle_exit: inner.config.idle_exit,
             unwatched_limit: inner.config.unwatched_limit,
             opening,
+            harness,
+            claude: (harness == Harness::ClaudeCode).then(|| claude::Program::of(&inner.config)),
         };
         let log = inner.config.dir.join("logs").join(format!("{id}.log"));
         let ready =
@@ -473,7 +534,7 @@ impl Reactor {
         let agent = row
             .agent
             .ok_or_else(|| error("unavailable", format!("session {id} never opened")))?;
-        self.spawn(id, seat::Opening::Resume(agent))
+        self.spawn(id, row.spec.harness, seat::Opening::Resume(agent))
     }
 
     /// Ready is `ensure` for a call that admits a command: an opening near re:agent's
@@ -649,7 +710,7 @@ impl Reactor {
         let result = info
             .result
             .ok_or_else(|| error("internal", "the question ended without a result"))?;
-        let model = self.row(id)?.spec.model;
+        let model = meter::priced_model(&self.inner, &self.row(id)?);
         // A side question's usage is not in the session's running total.
         let usage = &result.usage;
         let gap = !usage.known || usage.unreported_attempts > 0;

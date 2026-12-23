@@ -226,6 +226,7 @@ pub fn labels(pairs: &[(&str, &str)]) -> Labels {
 /// Spec makes a worktree of `repo` on `branch`.
 pub fn spec(repo: &Path, branch: &str, pairs: &[(&str, &str)]) -> Spec {
     Spec {
+        harness: Default::default(),
         workspace: Workspace::Worktree {
             repo: repo.into(),
             base: "main".into(),

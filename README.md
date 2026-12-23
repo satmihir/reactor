@@ -1,8 +1,10 @@
 # reactor
 
-reactor runs many [re:agent](https://github.com/satmihir/re-agent) Sessions for one consumer
-that embeds it. A **session** is a re:agent Session, the process that serves it, the git
-worktree it works in, and labels: opaque key/value strings only the consumer interprets.
+reactor runs many coding-agent sessions for one consumer that embeds it. A **session** is an
+agent's conversation, the process that serves it, the git worktree it works in, and labels:
+opaque key/value strings only the consumer interprets. The agent is
+[re:agent](https://github.com/satmihir/re-agent), which is built in, or
+[Claude Code](#claude-code), which the user installs and signs in to.
 reactor starts, stops and resumes sessions, hands their host-tool calls to the consumer, keeps
 one durable event stream across all of them, and meters what they spend.
 
@@ -32,7 +34,7 @@ fn main() {
 Then:
 
 ```rust
-use reactor::{Config, Reactor, Spec, Workspace, Permissions, HostToolOutcome};
+use reactor::{Config, Harness, Reactor, Spec, Workspace, Permissions, HostToolOutcome};
 
 let exe = std::env::current_exe()?;
 let mut config = Config::new(data_dir.join("reactor"), vec![exe.into(), "reactor-seat".into()]);
@@ -41,6 +43,7 @@ let reactor = Reactor::open(config)?;
 reactor.on_tool(|call| HostToolOutcome { ok: true, message: String::new(), data: answer(call) })?;
 
 let id = reactor.start(Spec {
+    harness: Harness::Reagent, // or Harness::ClaudeCode
     workspace: Workspace::Worktree { repo: repo.into(), base: "main".into(), branch: "fix-auth".into() },
     model: "gpt-6.1-sol".into(),
     effort: None,
@@ -101,6 +104,68 @@ A viewer shows what has been recorded. Reactors do nearly all the recording, so 
 viewer shows the sessions as the last one left them: a session can read `working` after its Run
 has ended or its process has died, until a reactor opens again.
 
+### Claude Code
+
+`Spec.harness = Harness::ClaudeCode` makes the session a Claude Code one. Every call in the
+table above works on it as it does on a re:agent session, and both kinds can run side by side.
+Its seat runs the `claude` program as a child (`claude -p`, with stream-json in and out), one
+long-lived process per session, in its own process group.
+
+- **Install and sign in yourself.** reactor never installs Claude Code or signs it in.
+  `Config.claude.program` names the executable (`claude` on the seat's PATH by default).
+  `start` fails with `unavailable` if it is not there.
+- **It uses the subscription Claude Code is logged in to.** In `-p` mode an API key in the
+  environment wins over the login, so the seat takes every inherited variable named
+  `ANTHROPIC_…` or `CLAUDE…` out of Claude Code's environment, except
+  `CLAUDE_CODE_OAUTH_TOKEN` (what `claude setup-token` prints, for machines with no browser)
+  and `CLAUDE_CONFIG_DIR`. This also keeps a consumer that itself runs inside Claude Code from
+  passing that session's settings on. To use a key or another endpoint on purpose, name it in
+  `Config.claude.env`, which is applied afterwards.
+- **Model and effort.** `model` is `fable`, `opus`, `sonnet`, `haiku` or a full `claude-…` ID;
+  `effort` is `low`, `medium`, `high`, `xhigh` or `max`. Claude Code decides which models the
+  account may use, when the first Run starts.
+- **Instructions** are given after Claude Code's own system prompt, not in place of it.
+- **Permissions** become tools Claude Code is denied: `read_only` denies `Edit`, `Write`,
+  `NotebookEdit`, `Bash` and `Monitor`; `commands: false` denies `Bash` and `Monitor`;
+  `web_search: false` denies `WebSearch` and `WebFetch`; `agents: false` denies `Task`,
+  `Agent`, `Workflow`, `SendMessage` and `ListAgents`. Tools that wait on a person or reach
+  outside the session (questions to the user, schedules, remote triggers, notifications,
+  worktrees) are always denied. Everything else runs without asking
+  (`--permission-mode bypassPermissions`); as with re:agent, there is no sandbox.
+- **Settings.** Claude Code loads the workspace's own CLAUDE.md and project settings and
+  nothing of the user's: no user settings, hooks, plugins or MCP servers
+  (`--setting-sources project --strict-mcp-config`). `Config.claude.setting_sources` changes
+  which settings it loads.
+- **Host tools** reach Claude Code as tools of an MCP server named `host`, which is the seat
+  program in another mode. A call goes to `on_tool` exactly as a re:agent session's does, may
+  take as long as the consumer needs, and is in the event stream under the tool's own name.
+- **`steer`** writes the guidance to the running turn; Claude Code reads it when the tool
+  calls in progress finish. Guidance that arrives as the turn ends becomes one more turn of
+  the same Run.
+- **`cancel`** interrupts the turn and the session stays open. If Claude Code has not ended
+  the turn fifteen seconds later, its process group is killed and the next message resumes
+  the session.
+- **`ask`** is answered by a copy of the session with no tools that is never saved
+  (`--resume … --fork-session --no-session-persistence --tools ""`), in a process of its own,
+  so the session is not interrupted and never sees the question. Each question reads the
+  session's whole context again.
+- **History and events** are made from what Claude Code writes on its output, kept by the
+  seat in `dir/claude/<session>/`. reactor never reads Claude Code's own transcript files,
+  whose format is internal. An agent the model starts is metered but its own messages and
+  tool calls are not in the stream or the history, as with re:agent's built-in agents.
+- **`SessionInfo.agent_session`** is Claude Code's session ID. With the session stopped,
+  `claude --resume <ID>` opens it in a terminal; what is done there is not in reactor's
+  history.
+- **A Run's `status`** is `completed`, `cancelled`, `failed` (with Claude Code's own words as
+  the reason, also when it exits in the middle of a turn) or `rate_limited`.
+- **The plan's limit.** When Claude Code reports that the subscription's rate-limit status
+  changed, the stream gets a `plan_limit` event with the status, the window and when it
+  resets. Sessions share the plan's quota with each other and with the user's own use of
+  Claude.
+
+A seat killed during a Run loses that Run, as a re:agent seat does. Claude Code was the seat's
+child and may still be running; the next seat to open the session ends it first.
+
 ### Built-in agents
 
 `Permissions.agents` (off by default) lets the session's model start and direct re:agent's own
@@ -132,6 +197,7 @@ given label; events of no session (the budget's) always match.
 | `tool_call`, `host_tool_call`, `tool_result`, `reply` | re:agent history | run, call_id, name, arguments / ok, code, message, effect / text |
 | `history_rewritten` | reactor | entries: history was rewritten (such as by compaction) and reactor skipped past it |
 | `usage_gap` | metering | source, unreported_attempts |
+| `plan_limit` | a Claude Code seat | status, window, resets_at |
 | `budget_exhausted`, `budget_raised` | metering | budget, spent |
 
 Text copied from history is clipped to 4 KiB; `read` has the full text.
@@ -179,6 +245,14 @@ to another process is never signalled.
   and `ask` with `budget_exhausted` until the budget is raised (`budget_raised`). Usage is only
   known after each model response, so spending can overshoot the budget by the responses in
   flight.
+- A Claude Code session is charged from what Claude Code reports: the usage on each model
+  message as it arrives, then the turn's own totals by model when the turn ends, which also
+  cover models that write no messages. So the budget can act during a long Run, and `usage`
+  has a row for each model the session used, named as Claude Code names it
+  (`claude-haiku-5-5`, not `haiku`); price those names. Input read from the cache is priced at
+  `cached_input`. Input written to the cache is priced at 1.25 times `input`, or twice `input`
+  when it is kept for an hour, which are Anthropic's rates. On a subscription the dollars are
+  an estimate of what the same usage would cost by the token, not a bill.
 - Only an open reactor enforces the budget. With none open, each session can spend for up to
   `config.unwatched_limit` before its seat cancels its Runs; see below. The next reactor to open
   charges what was spent.
@@ -212,12 +286,14 @@ to another process is never signalled.
 
 `dir/reactor.db` (SQLite: sessions, labels, Runs, events, usage, agents, host-tool calls, settings),
 `dir/host.sock`, `dir/lock`, `dir/logs/<session>.log` (seat stderr), `dir/worktrees/<session>`.
-re:agent keeps its checkpoints in its own cache folder, in the seats' environment.
+re:agent keeps its checkpoints in its own cache folder, in the seats' environment. A Claude
+Code session has `dir/claude/<its Claude Code session ID>/` (state, history journal, lease,
+the host tools' MCP configuration) and a socket `dir/<start of the session ID>.s`; Claude Code
+keeps its own transcript under the user's `~/.claude`.
 
 ## Left out on purpose
 
-Approving access to other folders, a Claude Code backend, streaming reply previews, a model
-proxy, and any sandbox.
+Approving access to other folders, streaming reply previews, a model proxy, and any sandbox.
 
 ## Development
 
@@ -232,6 +308,19 @@ The tests run offline with no API key. They use a loopback server playing the mo
 worktrees in temporary repositories under `/tmp` (to keep socket paths short on macOS), and real
 seat processes. Consumer restarts are tested by running a test as a child consumer and killing
 it.
+
+The Claude Code tests (`tests/claude.rs`) run a stand-in for the `claude` program,
+`tests/fake/claude.rs`, which speaks the parts of its command line and stream-json protocol a
+seat uses, as Claude Code 2.1.357 was seen to speak them.
+
+`tests/claude_live.rs` is the opt-in run against the real Claude Code: a host tool, guidance
+during a Run, a side question, a cancel, and a stop and resume, on `haiku`. It takes under a
+minute and a few cents of usage from whatever Claude Code is signed in with. Run it after
+updating Claude Code:
+
+```bash
+REACTOR_LIVE=1 cargo test --test claude_live -- --ignored --no-capture
+```
 
 `tests/live.rs` is one opt-in run against a real model, and it spends real tokens: about a
 tenth of a cent with `gpt-6-luna`, under a $1 budget. It needs re:agent credentials on the

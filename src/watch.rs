@@ -1,6 +1,6 @@
 use crate::registry::Registry;
 use crate::{error, follow, Error};
-use reagent::session_api::{RunKind, RunState, SessionApi};
+use reagent::session_api::{RunInfo, RunKind, RunRef, RunState, SessionApi};
 use serde_json::json;
 use std::fs::File;
 use std::os::fd::AsRawFd;
@@ -54,10 +54,27 @@ fn unwatched(dir: &Path) -> Option<Option<Lock>> {
     }
 }
 
+/// Runs is what the watch needs of a seat's session, whatever harness runs it: its live Runs,
+/// and a way to cancel one that says how the Run stands afterwards.
+pub(crate) trait Runs: Send + 'static {
+    fn live(&self) -> Result<Vec<RunInfo>, String>;
+    fn cancel(&self, run: &RunRef) -> Result<RunInfo, String>;
+}
+
+impl Runs for SessionApi {
+    fn live(&self) -> Result<Vec<RunInfo>, String> {
+        Ok(self.get_snapshot().map_err(|e| e.message)?.live_runs)
+    }
+
+    fn cancel(&self, run: &RunRef) -> Result<RunInfo, String> {
+        self.cancel_run(run).map_err(|e| e.message)
+    }
+}
+
 /// Start watches, from inside a seat, for a reactor to have `dir` open. Only an open reactor
 /// meters and enforces the budget, so once there has been none for `limit` the seat cancels
 /// its live Runs. The Session stays open and idle, for the next reactor to find.
-pub(crate) fn start(api: SessionApi, dir: PathBuf, session: String, limit: Duration) {
+pub(crate) fn start(api: impl Runs, dir: PathBuf, session: String, limit: Duration) {
     let pause = (limit / 4).clamp(Duration::from_millis(20), Duration::from_secs(1));
     std::thread::spawn(move || {
         let mut watched = Instant::now();
@@ -80,16 +97,16 @@ pub(crate) fn start(api: SessionApi, dir: PathBuf, session: String, limit: Durat
 
 /// Cancel cancels every live Run and records it as `session_unwatched`; with none left to
 /// cancel it does nothing.
-fn cancel(api: &SessionApi, dir: &Path, session: &str) -> Result<(), String> {
-    let snapshot = api.get_snapshot().map_err(|e| e.message)?;
+fn cancel(api: &impl Runs, dir: &Path, session: &str) -> Result<(), String> {
+    let live = api.live()?;
     let mut cancelled = Vec::new();
     let mut never_started = Vec::new();
     // The newest go first, so that no queued Run starts when the one before it ends.
-    for run in snapshot.live_runs.iter().rev() {
+    for run in live.iter().rev() {
         if run.cancel_requested {
             continue;
         }
-        let Ok(now) = api.cancel_run(&run.run) else {
+        let Ok(now) = api.cancel(&run.run) else {
             continue;
         };
         cancelled.push(run.run.run_id.clone());
