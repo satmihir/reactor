@@ -81,6 +81,10 @@ fn sync(inner: &Inner, id: &str, seat: &Seat, conn: &mut Connection) -> Result<E
             run: run.run.clone(),
         })?;
         if info.state == RunState::Terminal {
+            // The Run may have ended since the snapshot above; its usage is charged before
+            // its end is reported, as it is when the end arrives as an event.
+            let now: SessionSnapshot = conn.call(&Request::GetSnapshot)?;
+            meter::charge_total(inner, id, &now.usage);
             finish(inner, id, &run.run, info.result.as_ref());
         }
     }
@@ -296,7 +300,8 @@ fn record(inner: &Inner, id: &str, run: &RunRef, mut end: RunEnd) {
     let Ok(Some(row)) = db.session(id) else {
         return;
     };
-    end.cost = meter::cost(prices.get(&row.spec.model), &end.usage);
+    let model = meter::priced_model(inner, &row);
+    end.cost = meter::cost(prices.get(&model), &end.usage);
     let _ = db.end_run(id, run, &end);
     inner.changed.notify_all();
 }

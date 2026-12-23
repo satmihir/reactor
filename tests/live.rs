@@ -112,6 +112,7 @@ fn a_live_session_runs_end_to_end() {
     // 3. One session with commands on and one host tool.
     let labels: Labels = [("check".to_string(), "live".to_string())].into();
     let spec = Spec {
+        harness: Default::default(),
         workspace: Workspace::Worktree {
             repo: repo.clone(),
             base: "main".into(),

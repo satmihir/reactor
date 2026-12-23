@@ -61,6 +61,12 @@ CREATE TABLE IF NOT EXISTS agents (
     seen_usage TEXT NOT NULL,
     PRIMARY KEY (session, agent)
 );
+CREATE TABLE IF NOT EXISTS claude_usage (
+    session TEXT NOT NULL,
+    model TEXT NOT NULL,
+    seen TEXT NOT NULL,
+    PRIMARY KEY (session, model)
+);
 CREATE TABLE IF NOT EXISTS host_calls (
     session TEXT NOT NULL,
     call_id TEXT NOT NULL,
@@ -307,6 +313,31 @@ impl Registry {
                 "INSERT INTO agents (session, agent, model, seen_usage) VALUES (?, ?, ?, ?)
                  ON CONFLICT DO UPDATE SET seen_usage = excluded.seen_usage",
                 params![id, agent, model, serde_json::to_string(seen).unwrap()],
+            )
+            .map(drop)
+            .map_err(text)
+    }
+
+    /// Claude_seen returns the total last read for one model of a Claude Code session.
+    pub fn claude_seen(&self, id: &str, model: &str) -> Result<Option<Value>, String> {
+        let seen: Option<String> = self
+            .db
+            .query_row(
+                "SELECT seen FROM claude_usage WHERE session = ? AND model = ?",
+                [id, model],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(text)?;
+        Ok(seen.map(|s| serde_json::from_str(&s).unwrap_or(Value::Null)))
+    }
+
+    pub fn set_claude_seen(&self, id: &str, model: &str, seen: &Value) -> Result<(), String> {
+        self.db
+            .execute(
+                "INSERT INTO claude_usage (session, model, seen) VALUES (?, ?, ?)
+                 ON CONFLICT DO UPDATE SET seen = excluded.seen",
+                params![id, model, seen.to_string()],
             )
             .map(drop)
             .map_err(text)

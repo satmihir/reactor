@@ -197,9 +197,11 @@ pub(crate) fn entries(
 }
 
 fn read(config: &Config, args: &[&str]) -> Result<String, String> {
+    // reactor's folder comes last, where a Claude Code session's store is.
     let output = Command::new(&config.seat[0])
         .args(&config.seat[1..])
         .args(args)
+        .arg(&config.dir)
         .envs(config.seat_env.iter().map(|(k, v)| (k, v)))
         .stdin(Stdio::null())
         .output()

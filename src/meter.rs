@@ -1,4 +1,6 @@
-use crate::Inner;
+use crate::claude::{self, Tokens};
+use crate::registry::Row;
+use crate::{Harness, Inner};
 use reagent::session_api::{SessionSnapshot, Usage};
 use reagent::session_socket::Request;
 use serde::{Deserialize, Serialize};
@@ -90,6 +92,10 @@ pub(crate) fn charge_total(inner: &Inner, id: &str, total: &Usage) {
         let Ok(Some(row)) = db.session(id) else {
             return;
         };
+        if row.spec.harness == Harness::ClaudeCode {
+            drop(db);
+            return charge_claude(inner, &row);
+        }
         if row.seen_usage.as_ref() != Some(total) {
             let _ = db.set_seen_usage(id, total);
         }
@@ -99,6 +105,73 @@ pub(crate) fn charge_total(inner: &Inner, id: &str, total: &Usage) {
     charge_growth(inner, id, model, "session", row.seen_usage.as_ref(), total);
     if let (true, Some(socket)) = (row.spec.permissions.agents, &row.socket) {
         charge_agents(inner, id, model, &socket.with_file_name("checkpoint.json"));
+    }
+}
+
+/// Priced_model is the model a session's own usage is priced at. Claude Code may have been
+/// given a family name, such as `haiku`; prices go by the model it says it runs.
+pub(crate) fn priced_model(inner: &Inner, row: &Row) -> String {
+    let said = match (row.spec.harness, &row.agent) {
+        (Harness::ClaudeCode, Some(agent)) => claude::model(&inner.config.dir, agent),
+        _ => None,
+    };
+    said.unwrap_or_else(|| row.spec.model.clone())
+}
+
+/// CACHE_WRITE and CACHE_WRITE_1H are what Anthropic charges to write input to its cache, for
+/// five minutes and for an hour, as multiples of the model's input price.
+const CACHE_WRITE: f64 = 1.25;
+const CACHE_WRITE_1H: f64 = 2.0;
+
+/// Claude_cost prices Claude Code's token counts, whose cache writes cost more than input.
+pub(crate) fn claude_cost(price: Option<&Price>, tokens: &Tokens) -> Option<f64> {
+    let price = price?;
+    let short = (tokens.cache_write - tokens.cache_write_1h).max(0) as f64;
+    let dollars = tokens.input as f64 * price.input
+        + tokens.cache_read as f64 * price.cached_input
+        + short * price.input * CACHE_WRITE
+        + tokens.cache_write_1h as f64 * price.input * CACHE_WRITE_1H
+        + tokens.output as f64 * price.output;
+    Some(dollars / 1_000_000.0)
+}
+
+/// Charge_claude charges what each model of a Claude Code session has used since reactor last
+/// looked. The seat keeps the totals by model in the session's folder: Claude Code's own count
+/// at the end of each turn, and before that the usage on each model message as it arrives, the
+/// model's agents included. So a session has a row for each model it used.
+fn charge_claude(inner: &Inner, row: &Row) {
+    let Some(agent) = &row.agent else {
+        return;
+    };
+    let Some(totals) = claude::usage(&inner.config.dir, agent) else {
+        return;
+    };
+    let prices = prices(inner);
+    for (model, total) in totals {
+        let seen = {
+            let db = inner.db.lock().unwrap();
+            let seen = db.claude_seen(&row.id, &model).ok().flatten();
+            let seen: Option<Tokens> = seen.and_then(|v| serde_json::from_value(v).ok());
+            if seen == Some(total) {
+                continue;
+            }
+            let _ = db.set_claude_seen(&row.id, &model, &serde_json::to_value(total).unwrap());
+            seen.unwrap_or_default()
+        };
+        let grown = total.grown(&seen);
+        if grown.nothing() {
+            continue;
+        }
+        let dollars = claude_cost(prices.get(&model), &grown);
+        record(
+            inner,
+            &row.id,
+            &model,
+            "session",
+            &grown.usage(),
+            dollars,
+            false,
+        );
     }
 }
 
@@ -163,11 +236,24 @@ fn charge_growth(
     }
 }
 
-/// Charge records usage a session spent, and a `usage_gap` event when some of it went
-/// unreported, and stops all work when spending uses up the budget.
+/// Charge prices usage a session spent from the price table and records it.
 pub(crate) fn charge(inner: &Inner, id: &str, model: &str, source: &str, usage: &Usage, gap: bool) {
     let prices = prices(inner);
     let dollars = cost(prices.get(model), usage);
+    record(inner, id, model, source, usage, dollars, gap);
+}
+
+/// Record keeps usage a session spent at the dollars it was priced at, and a `usage_gap` event
+/// when some of it went unreported, and stops all work when spending uses up the budget.
+fn record(
+    inner: &Inner,
+    id: &str,
+    model: &str,
+    source: &str,
+    usage: &Usage,
+    dollars: Option<f64>,
+    gap: bool,
+) {
     let exhausted = {
         let db = inner.db.lock().unwrap();
         let _ = db.add_usage(id, model, source, usage, dollars);
