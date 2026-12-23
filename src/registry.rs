@@ -1,5 +1,5 @@
 use crate::{Event, Labels, RunEnd, Spec, UsageRow};
-use reagent::session_api::{RunRef, Usage};
+use reagent::session_api::{RunRef, SavedSession, Usage};
 use rusqlite::{params, params_from_iter, Connection, OpenFlags, OptionalExtension};
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -182,6 +182,32 @@ impl Registry {
             .map_err(text)?;
         }
         tx.commit().map_err(text)
+    }
+
+    /// Insert_adopted adds a session the agent program already has. History and usage from
+    /// before now, as `saved` counts them, are passed over.
+    pub fn insert_adopted(
+        &self,
+        id: &str,
+        spec: &Spec,
+        workspace: &Path,
+        agent: &str,
+        saved: Option<&SavedSession>,
+    ) -> Result<(), String> {
+        self.insert_session(id, spec, workspace, false)?;
+        self.db
+            .execute(
+                "UPDATE sessions SET state = 'idle', agent = ?, entry_position = ?, seen_usage = ?
+                 WHERE id = ?",
+                params![
+                    agent,
+                    saved.map_or(0, |s| s.entries),
+                    saved.map(|s| serde_json::to_string(&s.usage).unwrap()),
+                    id
+                ],
+            )
+            .map(drop)
+            .map_err(text)
     }
 
     fn rows(&self, filter: &str, args: Vec<String>) -> Result<Vec<Row>, String> {

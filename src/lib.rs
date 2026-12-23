@@ -17,7 +17,9 @@ mod watch;
 mod worktree;
 
 pub use meter::{Price, UsageRow};
-pub use reagent::session_api::{EntryView, HostTool, HostToolOutcome, SavedEntryPage, Usage};
+pub use reagent::session_api::{
+    EntryView, HostTool, HostToolOutcome, SavedEntryPage, SavedSession, Usage,
+};
 pub use viewer::Viewer;
 
 use process::Seat;
@@ -454,15 +456,7 @@ impl Reactor {
         }
         let gate = inner.gate(&id);
         let _held = gate.lock().unwrap();
-        let opening = seat::Opening::New(seat::Open {
-            harness: spec.harness,
-            workspace: workspace.clone(),
-            model: spec.model.clone(),
-            effort: spec.effort.clone(),
-            instructions: spec.instructions.clone(),
-            permissions: spec.permissions,
-            host_tools: spec.host_tools.clone(),
-        });
+        let opening = seat::Opening::New(seat::Open::of(&spec, workspace.clone()));
         match self.spawn(&id, spec.harness, opening) {
             Ok(_) => Ok(id),
             Err(e) => {
@@ -476,6 +470,64 @@ impl Reactor {
                 Err(e)
             }
         }
+    }
+
+    /// Adopt takes over a session the agent program saved without reactor: `agent` is its
+    /// re:agent Session ID, or its Claude Code session ID. Nothing starts until the next call
+    /// that needs a process, which resumes it. `spec.workspace` must be the `Existing` folder
+    /// it worked in. A re:agent Session keeps the model and permissions it was saved with,
+    /// whatever `spec` says; a Claude Code one goes on with those in `spec`. Its past is
+    /// neither charged nor turned into events. Refused with `conflict` if reactor has it
+    /// already, and with `busy` while another process has a re:agent Session open; Claude Code
+    /// has no such lock, so the caller must know that no other process runs the session.
+    pub fn adopt(&self, spec: Spec, agent: &str) -> Result<String, Error> {
+        let inner = &self.inner;
+        let Workspace::Existing(workspace) = spec.workspace.clone() else {
+            return Err(error(
+                "invalid_argument",
+                "an adopted session works where it did before",
+            ));
+        };
+        let saved = match spec.harness {
+            Harness::ClaudeCode => {
+                check_model(spec.harness, &spec.model, spec.effort.as_deref())?;
+                None
+            }
+            Harness::Reagent => {
+                let saved = process::saved(&inner.config, agent)
+                    .map_err(|e| error("unavailable", e))?
+                    .ok_or_else(|| error("not_found", format!("no re:agent Session {agent}")))?;
+                if saved.open {
+                    return Err(error(
+                        "busy",
+                        format!("another process has re:agent Session {agent} open"),
+                    ));
+                }
+                Some(saved)
+            }
+        };
+        let id = reagent::types::new_id();
+        let db = inner.db.lock().unwrap();
+        let known = db.sessions(&Labels::new())?;
+        if known.iter().any(|row| row.agent.as_deref() == Some(agent)) {
+            return Err(error(
+                "conflict",
+                format!("reactor already has session {agent}"),
+            ));
+        }
+        if spec.harness == Harness::ClaudeCode {
+            let open = seat::Open::of(&spec, workspace.clone());
+            claude::adopt(&inner.config.dir, &id, agent, open)
+                .map_err(|e| error("invalid_argument", e))?;
+        }
+        db.insert_adopted(&id, &spec, &workspace, agent, saved.as_ref())?;
+        db.event(
+            Some(&id),
+            "session_adopted",
+            json!({"workspace": workspace, "agent_session": agent, "model": spec.model}),
+        )?;
+        inner.changed.notify_all();
+        Ok(id)
     }
 
     /// Spawn starts a seat for `opening` and follows it. The caller holds the session's gate.
@@ -647,12 +699,25 @@ impl Reactor {
     /// Send gives the session a message. It starts a Run, or queues behind the one in
     /// progress, and returns the Run's ID.
     pub fn send(&self, id: &str, text: &str, note: Option<&str>) -> Result<String, Error> {
+        self.send_once(id, &reagent::types::new_id(), text, note)
+    }
+
+    /// Send_once is `send` for a consumer whose own caller may repeat a request: while the
+    /// session's process runs, the same `request_id` is the same message, sent once, and
+    /// returns the same Run.
+    pub fn send_once(
+        &self,
+        id: &str,
+        request_id: &str,
+        text: &str,
+        note: Option<&str>,
+    ) -> Result<String, Error> {
         let gate = self.inner.gate(id);
         let _held = gate.lock().unwrap();
         self.affordable()?;
         let seat = self.ready(id)?;
         let request = Request::SendMessage {
-            request_id: reagent::types::new_id(),
+            request_id: request_id.into(),
             text: text.into(),
             note: note.map(Into::into),
         };
@@ -780,6 +845,13 @@ impl Reactor {
             }
             db = inner.changed.wait_timeout(db, deadline - now).unwrap().0;
         }
+    }
+
+    /// Saved returns what is stored for the session, whether or not a process serves it: when
+    /// it last changed, its first message, how its last Run ended and its total usage. None
+    /// until its process has first saved it.
+    pub fn saved(&self, id: &str) -> Result<Option<SavedSession>, Error> {
+        viewer::saved(&self.inner.config, &self.inner.db, id)
     }
 
     /// Read returns a page of the session's history ending before Entry `before`, or its

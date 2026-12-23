@@ -1,4 +1,4 @@
-use crate::{claude, host_tools, watch, Harness, Permissions};
+use crate::{claude, host_tools, watch, Harness, Permissions, Spec};
 use reagent::session_api::{
     open_session, read_saved_entries, resume_session, saved_sessions, HostTool, SessionOptions,
 };
@@ -46,6 +46,20 @@ pub(crate) struct Open {
     pub instructions: Option<String>,
     pub permissions: Permissions,
     pub host_tools: Vec<HostTool>,
+}
+
+impl Open {
+    pub fn of(spec: &Spec, workspace: PathBuf) -> Self {
+        Self {
+            harness: spec.harness,
+            workspace,
+            model: spec.model.clone(),
+            effort: spec.effort.clone(),
+            instructions: spec.instructions.clone(),
+            permissions: spec.permissions,
+            host_tools: spec.host_tools.clone(),
+        }
+    }
 }
 
 /// Main runs the seat program with the arguments that follow its name and returns the exit

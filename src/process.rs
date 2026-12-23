@@ -209,7 +209,10 @@ fn read(config: &Config, args: &[&str]) -> Result<String, String> {
     if !output.status.success() {
         return Err(String::from_utf8_lossy(&output.stderr).trim().to_owned());
     }
-    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+    // The answer is the last line; a consumer's own binary may print before it, as it may
+    // before a seat's ready line.
+    let output = String::from_utf8_lossy(&output.stdout);
+    Ok(output.trim_end().lines().last().unwrap_or("").to_owned())
 }
 
 fn last_line(log: &Path) -> String {

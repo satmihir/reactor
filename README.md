@@ -69,15 +69,18 @@ are process environment in re:agent, not per Session, so they belong there.
 | `Reactor::open(config)` | Opens reactor's folder (one reactor at a time). Follows sessions whose seats still run and settles the ones whose seats ended while no reactor was watching. |
 | `on_tool(handler)` | One handler for every host-tool call, given the session ID and labels. |
 | `start(spec)` | Makes the worktree, starts the seat, returns the session ID. A model or effort that re:agent's catalog does not list is refused with `invalid_argument` before anything is made. |
+| `adopt(spec, agent)` | Takes over a session the agent program saved without reactor, by its re:agent Session ID or Claude Code session ID, in the `Existing` folder it worked in. It resumes on the next call that needs a process. Its past is not charged or turned into events, and a Claude Code session's history starts empty. Refused with `conflict` if reactor has it, and `busy` while another process has a re:agent Session open. Claude Code has no such lock: make sure nothing else runs the session. |
 | `stop(id)` | Cancels live work and ends the process. The session can resume. |
 | `retire(id, remove_worktree)` | Ends the session for good. Removes the worktree reactor made if asked, and keeps the branch. |
 | `list(labels)`, `status(id)` | Sessions carrying every given label, oldest first; state, pid, workspace, branch. |
 | `send(id, text, note)` | Starts a Run, or queues it behind the one in progress. Returns the Run ID. |
+| `send_once(id, request_id, text, note)` | `send` for a request that may be repeated: while the session's process runs, the same `request_id` is sent once and returns the same Run. |
 | `steer(id, run, text)` | Guidance for the Run in progress, applied at its next settled boundary. |
 | `ask(id, question)` | A side question without tools that never enters history. Returns the answer. |
 | `cancel(id, run)`, `wait(id, run)` | Cancel a Run; wait for its `RunEnd`. |
 | `events(cursor, labels, wait)` | Events after `cursor` across all sessions, waiting up to `wait` for one. |
 | `read(id, before)` | A page of a session's history (re:agent `EntryView`s) ending before `before`. |
+| `saved(id)` | What is stored for a session, process or not: when it last changed, its first message, how its last Run ended, its total usage (re:agent's `SavedSession`). |
 | `set_prices(table)`, `set_budget(dollars)`, `usage(labels)` | Metering; see below. |
 
 There is no resume call. Any call that needs a process starts one, so a stopped, lost or idle
@@ -96,7 +99,7 @@ let viewer = reactor::Viewer::open(config)?; // the same Config the consumer ope
 for session in viewer.list(&Labels::new())? { /* … */ }
 ```
 
-`Viewer` has `list`, `status`, `usage`, `events` and `read`, which answer as `Reactor`'s do, and
+`Viewer` has `list`, `status`, `usage`, `events`, `saved` and `read`, which answer as `Reactor`'s do, and
 no call that starts, sends or changes anything. `open` refuses with `not_found` if no reactor has
 ever opened the folder. `events` checks for news every tenth of a second.
 
@@ -188,7 +191,7 @@ given label; events of no session (the budget's) always match.
 
 | Kind | Source | Payload |
 |---|---|---|
-| `session_started`, `session_stopped`, `session_retired`, `session_lost` | reactor | workspace, branch, model / – / worktree_removed, reason / run |
+| `session_started`, `session_adopted`, `session_stopped`, `session_retired`, `session_lost` | reactor | workspace, branch, model / workspace, agent_session, model / – / worktree_removed, reason / run |
 | `process_started`, `process_exited` | reactor | pid / pid, reason (`idle`, `stop`, `retire`, `reopen`, `exited`) |
 | `session_unwatched` | the seat | runs: the Runs it cancelled because no reactor was open |
 | `run_changed` | re:agent change events | run, state, activity |
